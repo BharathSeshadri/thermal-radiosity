@@ -66,12 +66,16 @@ def geometric_view_factor(triangle_i, triangle_j, distance_threshold=1e-6):
     return max(0.0, view_factor)
 
 
-def is_visible_embree(centroid_i, centroid_j, embree_scene):
+def is_visible_embree(tri_i, tri_j, mesh_trimesh, epsilon=1e-6):
     """
     Check if line of sight from i to j is unobstructed.
+    Uses trimesh ray-triangle intersection testing.
     
     Returns: True if visible (not occluded), False otherwise
     """
+    centroid_i = tri_i['centroid']
+    centroid_j = tri_j['centroid']
+
     direction = centroid_j - centroid_i
     distance = np.linalg.norm(direction)
     
@@ -80,19 +84,32 @@ def is_visible_embree(centroid_i, centroid_j, embree_scene):
     
     direction_normalized = direction / distance
     
-    # Ray slightly offset from i to avoid self-intersection
-    ray_origin = centroid_i + direction_normalized * 1e-6
+    # Match pseudocode: offset along emitter normal to reduce self-hits
+    ray_origin = centroid_i + tri_i['normal'] * epsilon
     
-    # Embree ray query
-    ray = np.array([ray_origin + direction_normalized * t for t in [0]])[0]
-    
-    # Cast ray: if it hits before reaching j, it's occluded
+    # Query trimesh: request multiple hits along ray
     try:
-        intersections = embree_scene.intersect(ray_origin, direction_normalized)
-        if intersections.size > 0:
-            hit_distance = intersections['t'].min() if 't' in intersections.dtype.names else None
-            if hit_distance is not None and hit_distance < distance - 1e-6:
-                return False
+        index_tri, index_ray, locations = mesh_trimesh.ray.intersects_id(
+            ray_origins=np.array([ray_origin]),
+            ray_directions=np.array([direction_normalized]),
+            multiple_hits=True,
+            return_locations=True
+        )
+
+        if len(index_tri) > 0:
+            tri_i_idx = tri_i['index']
+            tri_j_idx = tri_j['index']
+
+            # Any hit on a third triangle between origin and target blocks visibility
+            for k in range(len(index_tri)):
+                hit_tri = int(index_tri[k])
+                if hit_tri == tri_i_idx or hit_tri == tri_j_idx:
+                    continue
+
+                hit_vec = locations[k] - ray_origin
+                hit_dist = float(np.dot(hit_vec, direction_normalized))
+                if epsilon < hit_dist < (distance - epsilon):
+                    return False
     except:
         pass
     
@@ -138,40 +155,30 @@ def calculate_radiosity(stl_file, temp_surface_c, emissivity,
                        temp_ambient_c=0, max_triangles=None):
     """
     Main radiosity calculation with Embree occlusion.
+    Also computes simplified (no occlusion) for comparison.
     
-    Returns: total_power (W)
+    Returns: (total_power_accurate, total_power_simplified, vf_array)
     """
     
     # Load mesh
     mesh, triangles_data = load_mesh_and_build_radiosity_data(stl_file, max_triangles)
     
-    # Build Embree scene for ray tracing
-    print("Building Embree ray tracing scene...")
-    try:
-        from pyembree import Mesh as EmbreeM
-        embree_mesh = EmbreeM(
-            mesh.vertices,
-            mesh.faces.astype(np.uint32)
-        )
-        embree_scene = embree_mesh
-    except:
-        print("Warning: Embree initialization may have issues")
-        embree_scene = None
+    # Build ray tracing acceleration structure
+    print("Building ray tracing acceleration structure...")
+    embree_scene = mesh  # Use trimesh's built-in ray tracing
+    print(f"  Ray tracing ready (using {type(mesh.ray).__name__})")
     
     # Convert temperatures to Kelvin
     temp_surface_k = temp_surface_c + 273.15
     temp_ambient_k = temp_ambient_c + 273.15
     delta_t4 = temp_surface_k**4 - temp_ambient_k**4
     
-    print(f"\nRadiosity Calculation:")
-    print(f"  Surface temperature: {temp_surface_c:.1f}°C ({temp_surface_k:.1f}K)")
-    print(f"  Ambient temperature: {temp_ambient_c:.1f}°C ({temp_ambient_k:.1f}K)")
-    print(f"  Emissivity: {emissivity:.3f}")
-    print(f"  Temperature difference^4: {delta_t4:.2e} K^4\n")
-    
     # Compute view factors with occlusion
-    total_power = 0.0
+    total_power_accurate = 0.0
+    total_power_simplified = 0.0
     view_factors_to_env = []
+    rays_cast = 0
+    rays_blocked = 0
     
     start_time = time.time()
     
@@ -180,8 +187,6 @@ def calculate_radiosity(stl_file, temp_surface_c, emissivity,
             print(f"  Progress: {i+1}/{len(triangles_data)}")
         
         sum_view_factors = 0.0
-        rays_cast = 0
-        rays_blocked = 0
         
         for j, tri_j in enumerate(triangles_data):
             if i == j:
@@ -193,36 +198,34 @@ def calculate_radiosity(stl_file, temp_surface_c, emissivity,
             if f_ij > 0:
                 # Check visibility via Embree
                 rays_cast += 1
-                if embree_scene and not is_visible_embree(tri_i['centroid'], 
-                                                          tri_j['centroid'], 
+                if embree_scene and not is_visible_embree(tri_i,
+                                                          tri_j,
                                                           embree_scene):
                     rays_blocked += 1
                     continue  # Occluded, don't accumulate
                 
                 sum_view_factors += f_ij
         
-        # View factor to environment
+        # View factor to environment (with occlusion)
         f_env = max(0.0, 1.0 - sum_view_factors)
         view_factors_to_env.append(f_env)
         
-        # Radiated power from this triangle
-        q_i = (emissivity * stefan_boltzmann * tri_i['area'] * 
-               f_env * delta_t4)
-        total_power += q_i
+        # Radiated power from this triangle (accurate - with occlusion)
+        q_i_accurate = (emissivity * stefan_boltzmann * tri_i['area'] * 
+                        f_env * delta_t4)
+        total_power_accurate += q_i_accurate
+        
+        # Simplified: assume F_env = 1.0 (no occlusion)
+        q_i_simplified = (emissivity * stefan_boltzmann * tri_i['area'] * 
+                         1.0 * delta_t4)
+        total_power_simplified += q_i_simplified
     
     elapsed = time.time() - start_time
     
     # Summary statistics
     vf_array = np.array(view_factors_to_env)
     
-    print(f"\nResults ({len(triangles_data)} triangles):")
-    print(f"  Total net radiated power: {total_power:.4f} W")
-    print(f"  Power density: {total_power / mesh.area:.2f} W/m²")
-    print(f"  Average view factor to environment: {vf_array.mean():.4f}")
-    print(f"  Min/Max view factor: {vf_array.min():.4f} / {vf_array.max():.4f}")
-    print(f"  Elapsed time: {elapsed:.2f}s\n")
-    
-    return total_power
+    return total_power_accurate, total_power_simplified, vf_array, mesh.area, elapsed, rays_cast, rays_blocked
 
 
 def main():
@@ -241,13 +244,42 @@ def main():
     
     args = parser.parse_args()
     
-    total_power = calculate_radiosity(
+    print(f"\nRadiosity Calculation:")
+    print(f"  Surface temperature: {args.temp_surface:.1f}°C ({args.temp_surface + 273.15:.1f}K)")
+    print(f"  Ambient temperature: {args.ambient:.2f}°C ({args.ambient + 273.15:.2f}K)")
+    print(f"  Emissivity: {args.emissivity:.3f}\n")
+    
+    power_accurate, power_simplified, vf_array, mesh_area, elapsed, rays_cast, rays_blocked = calculate_radiosity(
         args.stl_file,
         args.temp_surface,
         args.emissivity,
         temp_ambient_c=args.ambient,
         max_triangles=args.max_triangles
     )
+    
+    # Format output
+    print("\n" + "="*70)
+    print("With Geometric Radiosity (Accurate):")
+    print(f"  Total net radiated power: {power_accurate:.4f} W")
+    print(f"  Power density: {power_accurate / mesh_area:.2f} W/m²")
+    print(f"  Min view factor: {vf_array.min():.4f}")
+    print(f"  Max view factor: {vf_array.max():.4f}")
+    
+    print("\nSimplified (View Factor = 1.0):")
+    print(f"  Total net radiated power: {power_simplified:.4f} W")
+    print(f"  Power density: {power_simplified / mesh_area:.2f} W/m²")
+    
+    print("\nComparison:")
+    diff = power_simplified - power_accurate
+    percent_diff = (diff / power_accurate) * 100
+    ratio = power_simplified / power_accurate
+    avg_vf = vf_array.mean()
+    print(f"  Difference: {diff:.4f} W ({percent_diff:.2f}%)")
+    print(f"  Ratio (Simplified/Accurate): {ratio:.4f}")
+    print(f"  Effective average view factor: {avg_vf:.4f}")
+    print(f"  Rays cast: {rays_cast}, blocked: {rays_blocked}")
+    print("="*70)
+    print(f"\nElapsed time: {elapsed:.2f}s")
 
 
 if __name__ == '__main__':
